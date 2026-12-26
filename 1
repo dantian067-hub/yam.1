@@ -1,0 +1,568 @@
+import os, json, sqlite3, secrets, hashlib, time, html, base64, hmac
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import parse_qs, urlsplit
+import csv, io
+from datetime import datetime, timezone, timedelta
+
+DB = os.getenv("TB_DB", "tianbao.sqlite3")
+PASSWORD = os.getenv("TB_ADMIN_PASSWORD", "")
+TG_SECRET = os.getenv("TB_TELEGRAM_SECRET", "")
+TG_GROUP = os.getenv("TB_TELEGRAM_GROUP_ID", "")
+
+def digest(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+def connect():
+    c = sqlite3.connect(DB, timeout=10)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA busy_timeout=10000")
+    return c
+
+def init():
+    with connect() as c:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS invites(
+            code TEXT PRIMARY KEY,
+            label TEXT,
+            expires INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS devices(
+            id TEXT PRIMARY KEY,
+            token TEXT,
+            label TEXT,
+            status TEXT,
+            host TEXT,
+            seen INTEGER,
+            state TEXT,
+            revoked INTEGER DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS events(
+            id INTEGER PRIMARY KEY,
+            ts INTEGER,
+            detail TEXT
+        );
+        CREATE TABLE IF NOT EXISTS tg_updates(
+            id INTEGER PRIMARY KEY,
+            day TEXT
+        );
+        CREATE TABLE IF NOT EXISTS daily_checkins(
+            device_id TEXT,
+            day TEXT,
+            state TEXT,
+            ticks INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(device_id,day,state)
+        );
+        """)
+
+def day():
+    return datetime.now(
+        timezone(timedelta(hours=8))
+    ).strftime("%Y-%m-%d")
+
+def event(c, detail):
+    c.execute(
+        "INSERT INTO events(ts,detail) VALUES(?,?)",
+        (int(time.time()), detail)
+    )
+
+def esc(x):
+    return html.escape(str(x))
+
+def stamp(t):
+    return time.strftime(
+        "%Y-%m-%d %H:%M:%S", time.localtime(t)
+    ) if t else "—"
+
+def safe_eq(a, b):
+    return hmac.compare_digest(a.encode(), b.encode())
+
+CSS = """
+*{box-sizing:border-box}
+body{margin:0;background:#101114;color:#ede9e1;font:15px 'Microsoft YaHei',sans-serif}
+header{padding:22px 5%;border-bottom:1px solid #34312b;background:#191a1e;display:flex;justify-content:space-between;align-items:center}
+header strong{color:#e3b96e;font-size:21px}
+main{max-width:1200px;margin:32px auto;padding:0 20px}
+h1{font-size:30px;margin:0 0 8px}
+h2{font-size:18px}
+p,small{color:#aaa9a5}
+aside{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:24px 0}
+.panel,.metric{background:#1a1c20;border:1px solid #34343a;border-radius:12px;padding:20px}
+.metric strong{font-size:34px;color:#e3b96e;display:block;margin-top:8px}
+.panel{margin-bottom:18px}
+input,button{padding:10px 13px;border-radius:7px;font:inherit}
+input{background:#111217;color:#fff;border:1px solid #45454b;min-width:200px}
+button{background:#d5aa63;color:#17120a;border:0;cursor:pointer;font-weight:bold}
+table{width:100%;border-collapse:collapse;text-align:left}
+td,th{padding:13px 9px;border-bottom:1px solid #34343a}
+th{color:#aaa9a5;font-size:13px}
+.on{color:#74d8a0}
+.off{color:#a8a8ad}
+.danger{background:transparent;color:#e9ad91;border:1px solid #785344}
+.scroll{overflow:auto}
+.notice{color:#e3b96e;word-break:break-all}
+@media(max-width:700px){
+aside{grid-template-columns:1fr 1fr}
+header{display:block}
+input{width:100%;margin-bottom:9px}
+td{white-space:nowrap}
+}
+"""
+
+class Handler(BaseHTTPRequestHandler):
+
+    def setup(self):
+        self.request.settimeout(15)
+        super().setup()
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, body, kind="application/json; charset=utf-8"):
+        if not isinstance(body, str):
+            body = json.dumps(body, ensure_ascii=False)
+        b = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        )
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def admin(self):
+        try:
+            raw = self.headers.get("Authorization", "")
+            u, p = base64.b64decode(
+                raw.split(" ", 1)[1], validate=True
+            ).decode().split(":", 1)
+            if u == "admin" and safe_eq(p, PASSWORD):
+                return True
+        except Exception:
+            pass
+        self.send_response(401)
+        self.send_header(
+            "WWW-Authenticate",
+            'Basic realm="Dazhan Hongtu Admin", charset="UTF-8"'
+        )
+        self.end_headers()
+        return False
+
+    def data(self, form=False):
+        size = int(self.headers.get("Content-Length", "0"))
+        if size < 0 or size > 65536:
+            raise ValueError()
+        raw = self.rfile.read(size).decode()
+        if form:
+            return {k: v[0] for k, v in parse_qs(raw).items()}
+        return json.loads(raw)
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self.reply(200, {"ok": True})
+        if self.path == "/report.csv":
+            if self.admin():
+                return self.report()
+            return
+        if self.path != "/":
+            return self.reply(404, {"error": "not found"})
+        if self.admin():
+            self.dashboard()
+
+    def report(self):
+        out = io.StringIO()
+        w = csv.writer(out)
+        w.writerow(["日期（UTC+8）", "员工编号", "工作类别（自报）", "签到次数"])
+
+        def cell(s):
+            s = str(s)
+            return "'" + s if s.lstrip().startswith(
+                ("=", "+", "-", "@")
+            ) else s
+
+        with connect() as c:
+            rows = c.execute("""
+                SELECT d.day,x.label,d.state,d.ticks
+                FROM daily_checkins d
+                JOIN devices x ON x.id=d.device_id
+                ORDER BY d.day DESC,x.label,d.state
+            """).fetchall()
+
+        for r in rows:
+            w.writerow([
+                cell(r["day"]),
+                cell(r["label"]),
+                cell(r["state"]),
+                r["ticks"]
+            ])
+
+        self.reply(
+            200, "\ufeff" + out.getvalue(),
+            "text/csv; charset=utf-8"
+        )
+
+    def dashboard(self, note=""):
+        now = int(time.time())
+
+        with connect() as c:
+            c.execute("DELETE FROM invites WHERE expires<?", (now,))
+            c.execute("DELETE FROM events WHERE ts<?", (now-30*86400,))
+            cutoff = (
+                datetime.now(timezone(timedelta(hours=8)))
+                - timedelta(days=30)
+            ).strftime("%Y-%m-%d")
+            c.execute(
+                "DELETE FROM daily_checkins WHERE day<?",
+                (cutoff,)
+            )
+            c.execute(
+                "DELETE FROM tg_updates WHERE day<?",
+                (time.strftime("%Y-%m-%d", time.gmtime(now-30*86400)),)
+            )
+            rows = c.execute(
+                "SELECT * FROM devices ORDER BY label"
+            ).fetchall()
+            inv = c.execute(
+                "SELECT count(*) FROM invites"
+            ).fetchone()[0]
+            msgs = c.execute(
+                "SELECT count(*) FROM tg_updates WHERE day=?",
+                (time.strftime("%Y-%m-%d", time.gmtime()),)
+            ).fetchone()[0]
+            events = c.execute(
+                "SELECT * FROM events ORDER BY id DESC LIMIT 15"
+            ).fetchall()
+
+        active = [r for r in rows if not r["revoked"]]
+        online = sum(
+            now-r["seen"] <= 90 and r["status"] == "online"
+            for r in active
+        )
+        csrf = digest(PASSWORD + "|admin-form")
+        cells = []
+
+        for r in rows:
+            if r["revoked"]:
+                status = "已解除"
+            elif now-r["seen"] <= 90 and r["status"] == "online":
+                status = "在线"
+            else:
+                status = "离线"
+
+            action = ""
+            if not r["revoked"]:
+                action = (
+                    f'<form method="post" action="/revoke">'
+                    f'<input type="hidden" name="csrf" value="{csrf}">'
+                    f'<button class="danger" name="id" value="{esc(r["id"])}">'
+                    f'解除绑定</button></form>'
+                )
+
+            color = "on" if status == "在线" else "off"
+            cells.append(
+                f'<tr><td>{esc(r["label"])}</td>'
+                f'<td>{esc(r["host"])}</td>'
+                f'<td class="{color}">{status}</td>'
+                f'<td>{esc(r["state"])}</td>'
+                f'<td>{stamp(r["seen"])}</td>'
+                f'<td>{action}</td></tr>'
+            )
+
+        logs = "".join(
+            f'<tr><td>{stamp(e["ts"])}</td><td>{esc(e["detail"])}</td></tr>'
+            for e in events
+        )
+
+        self.reply(200, f"""
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>大展宏图企业管理</title>
+<style>{CSS}</style>
+<header>
+<strong>大展宏图 · 企业终端管理</strong>
+<small>管理员控制台 / V1.1</small>
+</header>
+<main>
+<h1>设备总览</h1>
+<p>员工自愿连接的公司设备 · 刷新查看最新状态</p>
+<aside>
+<div class="metric">已绑定 / 50<strong>{len(active)}</strong></div>
+<div class="metric">在线<strong>{online}</strong></div>
+<div class="metric">离线<strong>{len(active)-online}</strong></div>
+<div class="metric">今日工作群消息（UTC）<strong>{msgs}</strong></div>
+</aside>
+
+<section class="panel">
+<h2>绑定新设备</h2>
+<p>每个编号生成独立的一次性绑定码，员工在客户端确认后输入。有效期30分钟。待绑定：{inv}</p>
+<form method="post" action="/invite">
+<input type="hidden" name="csrf" value="{csrf}">
+<input name="label" maxlength="64" required placeholder="例如：客服 A01">
+<button>生成绑定码</button>
+</form>
+<p class="notice">{esc(note)}</p>
+</section>
+
+<section class="panel">
+<h2>设备列表</h2>
+<div class="scroll">
+<table>
+<thead>
+<tr><th>编号 / 员工</th><th>设备别名</th><th>连接状态</th>
+<th>员工自报任务</th><th>最后签到</th><th>操作</th></tr>
+</thead>
+<tbody>
+{''.join(cells) or '<tr><td colspan="6">暂无设备，请先生成绑定码</td></tr>'}
+</tbody>
+</table>
+</div>
+</section>
+
+<section class="panel">
+<h2>Telegram 工作群</h2>
+<p>{'已配置：仅统计指定工作群消息数量，不保存内容或发送者。' if TG_SECRET and TG_GROUP else '尚未配置企业工作群机器人。'}</p>
+</section>
+
+<section class="panel">
+<h2>工作签到报表</h2>
+<p>按工作类别统计签到次数，不代表实际操作或工作时长。</p>
+<a style="color:#e3b96e" href="/report.csv">导出CSV报表</a>
+</section>
+
+<section class="panel">
+<h2>管理审计</h2>
+<table>
+<tr><th>时间（服务器时区）</th><th>操作</th></tr>
+{logs or '<tr><td colspan="2">暂无记录</td></tr>'}
+</table>
+</section>
+
+<p>仅用于透明、知情确认的企业设备管理。不采集聊天正文、按键、屏幕、密码或后台进程。</p>
+</main>
+</html>
+""", "text/html; charset=utf-8")
+
+    def do_POST(self):
+        p = urlsplit(self.path).path
+
+        try:
+            if p in ("/invite", "/revoke"):
+                if not self.admin():
+                    return
+                d = self.data(True)
+
+                if not safe_eq(
+                    d.get("csrf", ""),
+                    digest(PASSWORD + "|admin-form")
+                ):
+                    return self.reply(403, {"error": "invalid form"})
+
+                with connect() as c:
+                    if p == "/invite":
+                        label = d.get("label", "").strip()[:64]
+                        if not label:
+                            return self.reply(
+                                400, {"error": "必须输入设备编号"}
+                            )
+
+                        c.execute("BEGIN IMMEDIATE")
+
+                        n = c.execute(
+                            "SELECT count(*) FROM devices WHERE revoked=0"
+                        ).fetchone()[0]
+
+                        i = c.execute(
+                            "SELECT count(*) FROM invites WHERE expires>?",
+                            (int(time.time()),)
+                        ).fetchone()[0]
+
+                        if n+i >= 50:
+                            return self.reply(
+                                409, {"error": "设备和待绑定码总数已达到50"}
+                            )
+
+                        code = secrets.token_urlsafe(12)
+                        c.execute(
+                            "INSERT INTO invites VALUES(?,?,?)",
+                            (digest(code), label, int(time.time())+1800)
+                        )
+                        event(c, "签发绑定码：" + label)
+                        note = "一次性绑定码：" + code
+
+                    else:
+                        c.execute(
+                            "UPDATE devices SET revoked=1 WHERE id=?",
+                            (d.get("id"),)
+                        )
+                        event(c, "解除设备绑定：" + str(d.get("id", ""))[:64])
+                        note = "已解除绑定"
+
+                return self.dashboard(note)
+
+            if p == "/enroll":
+                d = self.data()
+
+                if d.get("consent") is not True:
+                    return self.reply(
+                        403, {"error": "consent required"}
+                    )
+
+                with connect() as c:
+                    c.execute("BEGIN IMMEDIATE")
+
+                    code = digest(str(d.get("code", "")))
+                    r = c.execute(
+                        "SELECT * FROM invites WHERE code=? AND expires>?",
+                        (code, int(time.time()))
+                    ).fetchone()
+
+                    if not r:
+                        return self.reply(
+                            403, {"error": "invalid or expired code"}
+                        )
+
+                    n = c.execute(
+                        "SELECT count(*) FROM devices WHERE revoked=0"
+                    ).fetchone()[0]
+
+                    if n >= 50:
+                        return self.reply(
+                            409, {"error": "capacity reached"}
+                        )
+
+                    id = secrets.token_hex(12)
+                    token = secrets.token_urlsafe(32)
+
+                    c.execute(
+                        "INSERT INTO devices VALUES(?,?,?,?,?,?,?,0)",
+                        (
+                            id, digest(token), r["label"], "online",
+                            str(d.get("alias", ""))[:64],
+                            int(time.time()), "未选择"
+                        )
+                    )
+
+                    c.execute(
+                        "DELETE FROM invites WHERE code=?", (code,)
+                    )
+                    event(c, "员工确认绑定：" + r["label"])
+
+                return self.reply(200, {"id": id, "token": token})
+
+            if p in ("/checkin", "/leave"):
+                d = self.data()
+                token = self.headers.get(
+                    "Authorization", ""
+                ).removeprefix("Bearer ")
+
+                state = d.get("state", "未选择")
+                if state not in (
+                    "客服", "工作群", "文档处理",
+                    "其他工作", "休息", "未选择"
+                ):
+                    return self.reply(400, {"error": "invalid state"})
+
+                status = d.get("status", "online")
+
+                if status not in ("online", "offline"):
+                    return self.reply(400, {"error": "invalid status"})
+
+                with connect() as c:
+                    r = c.execute(
+                        "SELECT * FROM devices WHERE id=? AND revoked=0",
+                        (str(d.get("id", "")),)
+                    ).fetchone()
+
+                    if not r or not safe_eq(r["token"], digest(token)):
+                        return self.reply(
+                            403, {"error": "invalid device"}
+                        )
+
+                    if p == "/leave":
+                        c.execute(
+                            "UPDATE devices SET revoked=1,status='offline' WHERE id=?",
+                            (r["id"],)
+                        )
+                        event(c, "员工主动解除绑定：" + r["label"])
+
+                    else:
+                        now = int(time.time())
+                        c.execute(
+                            "UPDATE devices SET seen=?,state=?,status=? WHERE id=? AND revoked=0",
+                            (now, state, status, r["id"])
+                        )
+
+                        if status == "online" and (
+                            now-r["seen"] >= 25
+                            or state != r["state"]
+                            or r["status"] != "online"
+                        ):
+                            c.execute("""
+                                INSERT INTO daily_checkins VALUES(?,?,?,1)
+                                ON CONFLICT(device_id,day,state)
+                                DO UPDATE SET ticks=ticks+1
+                            """, (r["id"], day(), state))
+
+                return self.reply(200, {"ok": True})
+
+            if p == "/telegram":
+                if not TG_SECRET or not TG_GROUP:
+                    return self.reply(403, {"error": "invalid hook"})
+
+                supplied = self.headers.get(
+                    "X-Telegram-Bot-Api-Secret-Token", ""
+                )
+
+                if not safe_eq(supplied, TG_SECRET):
+                    return self.reply(403, {"error": "invalid hook"})
+
+                d = self.data()
+                m = d.get("message", {})
+
+                if (
+                    str(m.get("chat", {}).get("id", "")) == TG_GROUP
+                    and isinstance(d.get("update_id"), int)
+                ):
+                    with connect() as c:
+                        c.execute(
+                            "INSERT OR IGNORE INTO tg_updates VALUES(?,?)",
+                            (
+                                d["update_id"],
+                                time.strftime("%Y-%m-%d", time.gmtime())
+                            )
+                        )
+
+                return self.reply(200, {"ok": True})
+
+            return self.reply(404, {"error": "not found"})
+
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return self.reply(400, {"error": "invalid request"})
+
+        except sqlite3.Error:
+            return self.reply(503, {"error": "database unavailable"})
+
+
+if __name__ == "__main__":
+    if len(PASSWORD) < 16:
+        raise SystemExit(
+            "Set TB_ADMIN_PASSWORD to at least 16 characters."
+        )
+
+    init()
+    host = os.getenv("TB_BIND", "127.0.0.1")
+    port = int(os.getenv("PORT", "8080"))
+
+    print(
+        f"Dazhan Hongtu Admin: http://{host}:{port}",
+        flush=True
+    )
+
+    ThreadingHTTPServer((host, port), Handler).serve_forever()
